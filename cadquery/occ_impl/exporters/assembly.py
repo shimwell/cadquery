@@ -3,7 +3,7 @@ import uuid
 
 from tempfile import TemporaryDirectory
 from shutil import make_archive
-from typing import Optional
+from typing import Callable, List, Optional
 
 from vtkmodules.vtkIOExport import vtkJSONSceneExporter, vtkVRMLExporter
 from vtkmodules.vtkRenderingCore import vtkRenderWindow
@@ -18,11 +18,14 @@ from OCP.StepShape import (
 )
 from OCP.StepGeom import StepGeom_TrimmedCurve
 from OCP.IFSelect import IFSelect_ReturnStatus
+from OCP.BRepTools import BRepTools_Modifier
 from OCP.TDF import TDF_Label
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDocStd import TDocStd_Document
+from OCP.TNaming import TNaming_Builder
+from OCP.TopoDS import TopoDS_Shape
 from OCP.XCAFApp import XCAFApp_Application
-from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ColorGen
+from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ColorGen, XCAFDoc_ShapeTool
 from OCP.XmlXCAFDrivers import (
     XmlXCAFDrivers_DocumentRetrievalDriver,
     XmlXCAFDrivers_DocumentStorageDriver,
@@ -41,20 +44,73 @@ from OCP.TCollection import (
 from OCP.PCDM import PCDM_StoreStatus
 from OCP.RWGltf import RWGltf_CafWriter
 from OCP.collections import (
+    Sequence_TDF_Label as TDF_LabelSequence,
     IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString as TColStd_IndexedDataMapOfStringString,
 )
 from OCP.Message import Message_ProgressRange
 from OCP.Interface import Interface_Static
+from OCP.Standard import Standard_NoSuchObject
 
 from ..assembly import AssemblyProtocol, toCAF, toVTK, toFusedCAF
 from ..geom import Location
-from ..shapes import Shape, Compound
+from ..shapes import Shape, Compound, _offsetCurvesToSplines
 from ...types import UnitLiterals, STEPExportModeLiterals
 
 
 class ExportModes:
     DEFAULT = "default"
     FUSED = "fused"
+
+
+def _replaceOffsetCurves(
+    doc: TDocStd_Document,
+) -> Callable[[TopoDS_Shape], TopoDS_Shape]:
+    """
+    Replace the offset curves in a document, which STEP export would drop, with b-splines.
+
+    :param doc: Document to be modified. Names, colors and layers are kept.
+    :return: Function that gives the replacement of a shape or subshape.
+    """
+
+    tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    modifiers: List[BRepTools_Modifier] = []
+
+    labels = TDF_LabelSequence()
+    tool.GetShapes(labels)
+
+    for label in labels:
+        if not XCAFDoc_ShapeTool.IsSimpleShape_s(label):
+            continue
+
+        modifier = _offsetCurvesToSplines(
+            Shape.cast(XCAFDoc_ShapeTool.GetShape_s(label))
+        )
+
+        if modifier is None:
+            continue
+
+        sublabels = TDF_LabelSequence()
+        XCAFDoc_ShapeTool.GetSubShapes_s(label, sublabels)
+
+        for el in (label, *sublabels):
+            old = XCAFDoc_ShapeTool.GetShape_s(el)
+            TNaming_Builder(el).Generated(modifier.ModifiedShape(old))
+
+        modifiers.append(modifier)
+
+    if modifiers:
+        tool.UpdateAssemblies()
+
+    def replacement(shape: TopoDS_Shape) -> TopoDS_Shape:
+        for modifier in modifiers:
+            try:
+                return modifier.ModifiedShape(shape)
+            except Standard_NoSuchObject:
+                pass
+
+        return shape
+
+    return replacement
 
 
 def exportAssembly(
@@ -112,6 +168,8 @@ def exportAssembly(
     else:  # Includes "default"
         _, doc = toCAF(assy, True,)
 
+    replacement = _replaceOffsetCurves(doc)
+
     session = XSControl_WorkSession()
     writer = STEPCAFControl_Writer(session, False)
     writer.SetColorMode(True)
@@ -134,7 +192,9 @@ def exportAssembly(
         for child in assy.objects.values():
             for subshape, name in child._subshape_names.items():
                 # find the topological STEP entity
-                entity = STEPConstruct.FindEntity_s(finder, subshape.wrapped)
+                entity = STEPConstruct.FindEntity_s(
+                    finder, replacement(subshape.wrapped)
+                )
 
                 occ_name = TCollection_HAsciiString(name)
 
@@ -321,6 +381,8 @@ def exportStepMeta(
 
     # Update the assemblies
     shape_tool.UpdateAssemblies()
+
+    _replaceOffsetCurves(doc)
 
     # Set up the writer and write the STEP file
     session = XSControl_WorkSession()

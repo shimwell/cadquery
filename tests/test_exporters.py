@@ -1092,3 +1092,57 @@ def test_toVTK():
     edge_data = edge_actor.GetMapper().GetInput()
     assert edge_data.GetNumberOfLines() > 0
     assert edge_data.GetNumberOfPolys() == 0
+
+
+SPLINE = [(0, 0), (10, 2), (14, 9), (6, 13), (-3, 7)]
+
+
+def _offset(z=0):
+    return (
+        Workplane(origin=(0, 0, z)).spline(SPLINE, periodic=True).close().offset2D(-1)
+    )
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        _offset().extrude(5),
+        _offset().revolve(90, (-40, 0), (-40, 1)),
+        # faces swept from an offset curve, with no edge that is one
+        _offset(-50)
+        .extrude(100)
+        .intersect(Workplane().transformed((20, 10, 0)).box(100, 100, 6)),
+        # the other curves and surfaces stay as they are
+        _offset().extrude(5).union(Workplane().center(5, 5).circle(2).extrude(9)),
+        Workplane(_offset().extrude(5).faces(">Z").wires().val()),
+    ],
+    ids=["extruded", "revolved", "tilted", "joined", "wire"],
+)
+def test_step_offset_curves(obj, tmpdir):
+    """
+    The STEP writer drops every edge and face with an offset curve.
+    """
+
+    shape = obj.val()
+    types = [e.geomType() for e in shape.Edges()]
+
+    path = os.path.join(tmpdir, "offset.step")
+    shape.exportStep(path)
+    res = importers.importStep(path)
+
+    assert res.faces().size() == len(shape.Faces())
+    assert res.edges().size() == len(shape.Edges())
+
+    # the new edges follow the old ones
+    new = compound(res.edges().vals())
+    for e in shape.Edges():
+        for p in e.positions([0, 0.25, 0.5, 0.75]):
+            assert Vertex.makeVertex(*p.toTuple()).distance(new) < 1e-5
+
+    # only the offset curves changed
+    new_types = [e.geomType() for e in res.edges().vals()]
+    for t in ("LINE", "CIRCLE"):
+        assert new_types.count(t) == types.count(t)
+
+    # the exported object did not change
+    assert [e.geomType() for e in shape.Edges()] == types

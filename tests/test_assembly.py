@@ -2836,3 +2836,61 @@ def test_assembly_with_solid_subshape_roundtrip(kind, tmpdir):
 
     assert "FACE_TAG" in child_subshape_names
     assert "SOLID_TAG" in child_subshape_names
+
+
+@pytest.mark.parametrize("mode", ["default", "fused", "meta"])
+def test_step_offset_curves(mode, tmpdir):
+    """
+    The STEP writer drops every face with an offset curve. Check that they are kept, with
+    their names, colors and layers.
+    """
+
+    pts = [(0, 0), (10, 2), (14, 9), (6, 13), (-3, 7)]
+    part = (
+        cq.Workplane().spline(pts, periodic=True).close().offset2D(-1).extrude(5).val()
+    )
+    top = cq.Workplane(part).faces(">Z").val()
+    side = cq.Workplane(part).faces("%EXTRUSION").val()
+
+    red, blue = cq.Color("red"), cq.Color("blue")
+
+    assy = cq.Assembly(name="root")
+    assy.add(part, name="a", color=red)
+    assy.add(part, name="b", loc=cq.Location(40, 0, 0), color=red)
+    assy.add(cq.Assembly(name="sub").add(part, name="c", loc=cq.Location(0, 40, 0)))
+    assy.add(box(1, 1, 1), name="box")
+
+    if mode != "fused":
+        assy.a.addSubshape(top, name="top_", color=blue, layer="top_layer")
+        assy.a.addSubshape(side, name="side_")
+
+    path = os.path.join(tmpdir, "offset.step")
+
+    if mode == "meta":
+        assert exportStepMeta(assy, path)
+    else:
+        assert exportAssembly(assy, path, mode, name_geometries=mode == "default")
+
+    solids = cq.importers.importStep(path).solids().vals()
+
+    assert sorted(len(s.Faces()) for s in solids) == [6, 9, 9, 9]
+    assert sorted(s.Center().toTuple()[:2] for s in solids) == [
+        approx(c, abs=0.1) for c in [(0, 0), (5.1, 6.3), (5.1, 46.3), (45.1, 6.3)]
+    ]
+
+    if mode == "default":
+        # the names of the faces and of their surfaces
+        with open(path) as f:
+            text = f.read()
+
+        assert len(re.findall(r"ADVANCED_FACE\('(top_|side_)'", text)) == 2
+        assert "PLANE('top_'" in text
+        assert re.search(r"B_SPLINE_SURFACE\w*\('side_'", text)
+
+        loaded = cq.Assembly.load(path)
+        a = loaded.objects["a"]
+        assert set(a._subshape_names.values()) == {"top_", "side_"}
+        assert [c.toTuple() for c in a._subshape_colors.values()] == [
+            approx(blue.toTuple(), abs=1e-3)
+        ]
+        assert list(a._subshape_layers.values()) == ["top_layer"]

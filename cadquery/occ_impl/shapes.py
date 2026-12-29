@@ -214,6 +214,7 @@ from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.BRepTools import (
     BRepTools,
     BRepTools_History,
+    BRepTools_Modifier,
     BRepTools_WireExplorer,
     BRepTools_ReShape,
 )
@@ -282,6 +283,7 @@ from OCP.TopAbs import TopAbs_ShapeEnum, TopAbs_Orientation
 from OCP.ShapeAnalysis import (
     ShapeAnalysis_FreeBounds,
     ShapeAnalysis_Edge,
+    ShapeAnalysis_ShapeContents,
     ShapeAnalysis_Wire,
     ShapeAnalysis_Surface,
     ShapeAnalysis,
@@ -316,7 +318,11 @@ from OCP.Aspect import Aspect_TOL_SOLID
 
 from OCP.Interface import Interface_Static
 
-from OCP.ShapeCustom import ShapeCustom, ShapeCustom_RestrictionParameters
+from OCP.ShapeCustom import (
+    ShapeCustom,
+    ShapeCustom_BSplineRestriction,
+    ShapeCustom_RestrictionParameters,
+)
 
 from OCP.BRepAlgo import BRepAlgo, BRepAlgo_NormalProjection
 
@@ -433,6 +439,83 @@ def fix(obj: TopoDS_Shape) -> TopoDS_Shape:
     sf.Perform()
 
     return downcast(sf.Shape())
+
+
+def _hasOffsetCurve(shape: Shape) -> bool:
+    """
+    Check if any edge is an offset curve or any face is swept from one.
+    """
+
+    contents = ShapeAnalysis_ShapeContents()
+    contents.Perform(shape.wrapped)
+
+    if contents.NbOffsetCurves() > 0:
+        return True
+
+    faces = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape.wrapped, ta.TopAbs_FACE, faces)
+
+    for f in map(TopoDS.Face, faces):
+        # a face can be only a triangulation
+        if BRep_Tool.Surface_s(f) is None:
+            continue
+
+        surf = BRepAdaptor_Surface(f, False)
+
+        if (
+            surf.GetType()
+            in (ga.GeomAbs_SurfaceOfExtrusion, ga.GeomAbs_SurfaceOfRevolution)
+            and surf.BasisCurve().GetType() == ga.GeomAbs_OffsetCurve
+        ):
+            return True
+
+    return False
+
+
+def _offsetCurvesToSplines(shape: Shape) -> BRepTools_Modifier | None:
+    """
+    Replace offset curves, and swept and offset surfaces, with b-splines.
+
+    The STEP writer of OCCT cannot translate offset curves and silently skips every edge
+    and face that uses one. The shape itself is not changed.
+
+    :param shape: Shape to be converted.
+    :return: Modifier that gives the replacement of the shape and of each of its subshapes,
+        None if there is nothing to replace.
+    """
+
+    if not _hasOffsetCurve(shape):
+        return None
+
+    TOL = 1e-6
+
+    # leave every other kind of curve as it is
+    params = ShapeCustom_RestrictionParameters()
+    params.ConvertCurve3d = False
+    params.ConvertCurve2d = False
+
+    rv = BRepTools_Modifier(shape.wrapped)
+    rv.Perform(
+        ShapeCustom_BSplineRestriction(
+            True,  # surfaces
+            True,  # 3D curves
+            True,  # 2D curves
+            TOL,  # 3D tolerance
+            TOL,  # 2D tolerance
+            ga.GeomAbs_C1,
+            ga.GeomAbs_C1,
+            9,  # max degree
+            1000,  # max number of segments
+            True,  # set degree to be leading
+            False,  # not rational
+            params,
+        )
+    )
+
+    # match the parametrization of the new curves on both sides of every edge
+    BRepLib.SameParameter_s(rv.ModifiedShape(shape.wrapped), TOL, True)
+
+    return rv
 
 
 class Shape(object):
@@ -566,7 +649,12 @@ class Shape(object):
         Interface_Static.SetCVal_s(
             "write.step.unit", outputUnit if outputUnit is not None else unit.upper()
         )
-        writer.Transfer(self.wrapped, STEPControl_AsIs)
+
+        modifier = _offsetCurvesToSplines(self)
+        writer.Transfer(
+            modifier.ModifiedShape(self.wrapped) if modifier else self.wrapped,
+            STEPControl_AsIs,
+        )
 
         return writer.Write(fileName)
 
